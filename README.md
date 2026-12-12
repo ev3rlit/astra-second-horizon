@@ -8,6 +8,43 @@
 
 이 저장소에는 3D 세계를 생성하는 C++ 소스, 카메라와 조명, 오리지널 음악과 환경음, 마지막 타이틀 이미지, MP4 제작 도구가 들어 있습니다. 위 이미지는 14.8초 지점의 렌더 프레임입니다. 완성된 영화 파일은 Mac에서 아래 명령으로 만듭니다.
 
+## 샘플 장면
+
+본편의 시간 순서대로 고른 여섯 장입니다. 각 이미지를 클릭하면 2592 × 1080 크기로 볼 수 있습니다.
+
+<table>
+  <tr>
+    <td width="50%">
+      <a href="docs/stills/waterline.jpg?raw=true"><img src="docs/stills/waterline.jpg" alt="잔잔한 수면 위로 드러난 작은 돌과 물결에 비친 가느다란 금빛 선들"></a><br>
+      <sub>00:02.4</sub> · <b>수면 위의 돌</b>
+    </td>
+    <td width="50%">
+      <a href="docs/stills/ridge.jpg?raw=true"><img src="docs/stills/ridge.jpg" alt="눈 덮인 능선 너머로 구름 속까지 솟아 있는 검은 장벽"></a><br>
+      <sub>00:24.0</sub> · <b>설산 너머의 장벽</b>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <a href="docs/stills/threshold.jpg?raw=true"><img src="docs/stills/threshold.jpg" alt="두 거대한 벽을 잇는 구조물의 아랫면을 따라 빛나는 금빛 선"></a><br>
+      <sub>00:33.3</sub> · <b>금빛 관문</b>
+    </td>
+    <td width="50%">
+      <a href="docs/stills/ascent.jpg?raw=true"><img src="docs/stills/ascent.jpg" alt="수직으로 솟은 벽 아래에서 올려다본 두 개의 거대한 곡선과 역광"></a><br>
+      <sub>00:42.8</sub> · <b>수직 상승</b>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <a href="docs/stills/cloudbreak.jpg?raw=true"><img src="docs/stills/cloudbreak.jpg" alt="구름을 뚫고 솟은 기둥 사이로 햇살이 비스듬히 쏟아지는 풍경"></a><br>
+      <sub>00:51.7</sub> · <b>구름 위의 기둥들</b>
+    </td>
+    <td width="50%">
+      <a href="docs/stills/rings.jpg?raw=true"><img src="docs/stills/rings.jpg" alt="구름 위에서 빛을 가리는 검은 구체와 그 주위를 두른 거대한 고리들"></a><br>
+      <sub>00:56.6</sub> · <b>빛을 가린 구체</b>
+    </td>
+  </tr>
+</table>
+
 ## Mac에서 시작하기
 
 [Homebrew](https://brew.sh/)와 Xcode Command Line Tools가 필요합니다. `clang++` 또는 `make`가 없으면 터미널에서 `xcode-select --install`을 먼저 실행하세요. 아래 명령은 Apple Silicon과 Intel Mac 모두 같은 방식으로 사용합니다.
