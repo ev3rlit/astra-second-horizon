@@ -15,6 +15,7 @@ import sys
 import time
 import wave
 from fractions import Fraction
+from itertools import groupby
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -41,12 +42,15 @@ FRAMES = LIVE * FPS
 KEYFRAMES = [sum(s[1] for s in CUT[:i]) for i in range(1, len(CUT) + 1)]
 # Width, height, terrain/volume detail, uniform sample cap (0 = per-shot budget), CRF.
 PROFILES = {
-    "master": (2592, 1080, 1, 0, 16),
+    "master": (2592, 1080, 1, 0, 12),
     "hd": (1920, 800, 1, 12, 18),
     "preview": (960, 400, 0, 4, 20),
     "stills": (1152, 480, 0, 6, 18),
 }
 SAMPLE_AT = (194, 90, 120, 120, 64, 137, 121, 318, 187)
+# (Internal take, zero-based frame) -> minimum samples for the master.
+# The narrow amber strip crosses the left edge during these two exposures.
+MASTER_FRAME_SPP = {(2, 76): 256, (2, 77): 256}
 HASHES = {
     TITLE: "e7b93da3885d8d453a7c77e8bd52215f7b1bde36e8b10e252b035d057842c97c",
     AUDIO: "5637e5a4c4e31f85c5d0b208684148d91a8a5549790eb9d41fe57c703764ac1d",
@@ -94,13 +98,40 @@ def complete(path, w, h):
         return False
 
 
+def sample_counts(profile):
+    cap = PROFILES[profile][3]
+    base = tuple(cap or spp for _, _, spp in CUT)
+    if profile != "master" or "ASTRA_MASTER_SPP" not in os.environ:
+        return base
+    # Use editorial order here, just like --shot and the progress log.
+    values = os.environ["ASTRA_MASTER_SPP"].split(",")
+    if len(values) != len(CUT) or any(not v.strip().isdecimal() for v in values):
+        fail("ASTRA_MASTER_SPP must contain 9 comma-separated sample counts.")
+    counts = tuple(map(int, values))
+    if any(not minimum <= value <= 256 for minimum, value in zip(base, counts)):
+        fail(f"ASTRA_MASTER_SPP must be at least {base} and at most 256 per shot.")
+    return counts
+
+
 def iter_shots(profile, only=None):
-    for index, (shot, sec, spp) in enumerate(CUT, start=1):
+    counts = sample_counts(profile)
+    for index, (shot, sec, _) in enumerate(CUT, start=1):
         if only is not None and only != index:
             continue
         frame = SAMPLE_AT[index - 1]
         interval = range(frame, frame + 1) if profile == "stills" else range(sec * FPS)
-        yield index, shot, interval, PROFILES[profile][3] or spp
+        yield index, shot, interval, counts[index - 1]
+
+
+def render_runs(profile, only=None):
+    """Group consecutive equal budgets without changing the editorial timeline."""
+    floors = MASTER_FRAME_SPP if profile == "master" else {}
+    for index, shot, numbers, base in iter_shots(profile, only):
+        def budget(frame):
+            return max(base, floors.get((shot, frame), 0))
+
+        for spp, run in groupby(numbers, budget):
+            yield index, shot, list(run), spp
 
 
 def check_assets(strict=False):
@@ -161,18 +192,73 @@ def renderer(shot):
     return ROOT / "build" / ("shore" if shot == 0 else "film")
 
 
+def metal_steps():
+    native = sys.platform == "darwin" and platform.machine() == "arm64"
+    value = os.environ.get("ASTRA_METAL", "8" if native else "0")
+    if value not in ("0", "1", "2", "4", "8"):
+        fail("ASTRA_METAL must be 0, 1, 2, 4 or 8.")
+    if value != "0" and not native:
+        fail("Metal requires a native Apple Silicon build.")
+    return value
+
+
+def render_signature(profile, metal):
+    # Thread count is intentionally excluded. Pixels are seeded by index, not worker.
+    signature = {
+        "profile": profile,
+        "geometry": list(PROFILES[profile][:3]),
+        "shots": [[s, len(frames), n] for _, s, frames, n in iter_shots(profile)],
+        "host": [platform.system(), platform.machine(), platform.release()],
+        "metal": metal,
+        "binaries": {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in (renderer(0), renderer(1))
+        },
+    }
+    if profile == "master":
+        signature["frame_spp_floors"] = [
+            [shot, n, spp] for (shot, n), spp in sorted(MASTER_FRAME_SPP.items())
+        ]
+    if sys.platform == "darwin":
+        signature["model"] = sp.check_output(["sysctl", "-n", "hw.model"], text=True).strip()
+        signature["embree"] = str(
+            Path(sp.check_output(["brew", "--prefix", "embree"], text=True).strip()).resolve().name
+        )
+    return signature
+
+
+def guard_cache(base, signature):
+    path = base / "renderer.json"
+    if path.is_file() and json.loads(path.read_text(encoding="utf-8")) == signature:
+        return
+    # Inspect the entire cache even for --shot. A different shot must not
+    # silently introduce another device, executable or volume sampling rate.
+    if any((base / "frames").glob("*.ppm")):
+        fail(
+            f"기존 프레임과 렌더 설정이 다릅니다. {path}와 ASTRA_METAL, ASTRA_MASTER_SPP를 확인하세요. "
+            f"새 버전을 만들려면 {base} 폴더 이름을 바꿔 보관하세요."
+        )
+    temp = path.with_suffix(".json.part")
+    temp.write_text(json.dumps(signature, indent=2) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
 def render_frames(profile, threads, only=None):
     w, h, quality, _, _ = PROFILES[profile]
     base = ROOT / "work" / profile
     cache = base / "frames"
     cache.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, ASTRA_THREADS=str(threads), OMP_NUM_THREADS=str(threads))
+    metal = metal_steps()
+    env = dict(os.environ, ASTRA_THREADS=str(threads), OMP_NUM_THREADS=str(threads), ASTRA_METAL=metal)
     ready, total = status(profile, only)
-    required = (total - ready) * (w * h * 3 + 64) + (1100000000 if only is None else 0)
+    if ready < total:
+        guard_cache(base, render_signature(profile, metal))
+        log(f"대기 적분  ·  Metal {metal}× + CPU" if metal != "0" else "대기 적분  ·  CPU")
+    encode_reserve = 1800000000 if profile == "master" else 1100000000
+    required = (total - ready) * (w * h * 3 + 64) + (encode_reserve if only is None else 0)
     free = shutil.disk_usage(base).free
     if free < required:
         fail(f"저장 공간이 부족합니다. 약 {(required - free) / 1e9:.1f} GB가 더 필요합니다.")
-    for index, shot, numbers, spp in iter_shots(profile, only):
+    for index, shot, numbers, spp in render_runs(profile, only):
         todo = []
         for i in numbers:
             path = cache / picture_name(shot, i)
@@ -183,7 +269,8 @@ def render_frames(profile, threads, only=None):
             todo.append(i)
         if todo:
             log(
-                f"장면 {index}/{len(CUT)}  ·  {w}×{h}  ·  CPU {threads}스레드  ·  남은 프레임 {len(todo)}"
+                f"장면 {index}/{len(CUT)}  ·  {w}×{h}  ·  기본 {spp} SPP  ·  "
+                f"CPU {threads}스레드  ·  구간 {min(todo)}–{max(todo)}  ·  남은 프레임 {len(todo)}"
             )
             args = [renderer(shot), shot, w, spp, quality, min(todo), max(todo) + 1, 1, cache]
             logfile = base / f"shot-{index:02}.log"
@@ -299,9 +386,12 @@ def frames(profile):
 
 def encode_args(profile, dest, threads):
     w, h, _, _, crf = PROFILES[profile]
+    # Tag the converted frames as well as the output stream. Some FFmpeg
+    # builds otherwise write unspecified primaries and transfer into the SPS.
     vf = (
         f"scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int:"
-        "out_color_matrix=bt709:out_range=tv,setsar=1,format=yuv420p"
+        "out_color_matrix=bt709:out_range=tv,setsar=1,format=yuv420p,"
+        "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     )
     params = (
         "aq-mode=3:aq-strength=0.89:deblock=-1,-1:scenecut=40:keyint=96:min-keyint=8:rc-lookahead=42"
@@ -367,10 +457,40 @@ def encode_args(profile, dest, threads):
     ]
 
 
+def verify_timeline(video, audio, packets):
+    # B frames are stored out of presentation order. A correct average FPS
+    # and packet count alone do not rule out a gap followed by a duplicate.
+    picture = [p for p in packets if p["stream_index"] == video["index"]]
+    sound = [p for p in packets if p["stream_index"] == audio["index"]]
+    if len(picture) != DURATION * FPS or not sound:
+        fail("Missing video or audio packets")
+    frame_ticks = 1 / (FPS * Fraction(video["time_base"]))
+    for n, packet in enumerate(sorted(picture, key=lambda p: p["pts"])):
+        if packet["pts"] != n * frame_ticks or packet["duration"] != frame_ticks:
+            fail(f"Invalid picture timestamp at frame {n}")
+    # AAC priming can precede time zero. The visible track must start at zero
+    # and cover the whole film without a hole or overlap.
+    end = sound[0]["pts"]
+    if end > 0 or audio["start_pts"] != 0:
+        fail("Audio does not start at time zero")
+    for packet in sound:
+        if packet["pts"] != end or packet["duration"] <= 0:
+            fail(f"Audio discontinuity at timestamp {end}")
+        end += packet["duration"]
+    if end * Fraction(audio["time_base"]) != DURATION:
+        fail("Audio and video do not end together")
+
+
 def verify(path, profile):
-    stream_data = json.loads(
-        sp.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)])
-    )["streams"]
+    probe = json.loads(
+        sp.check_output(
+            [
+                "ffprobe", "-v", "error", "-show_streams", "-show_packets",
+                "-show_entries", "stream:packet=stream_index,pts,duration", "-of", "json", str(path),
+            ]
+        )
+    )
+    stream_data = probe["streams"]
     if len(stream_data) != 2:
         fail("Expected one image track and one soundtrack")
     v, a = stream_data
@@ -378,14 +498,24 @@ def verify(path, profile):
         v["codec_name"] == "h264"
         and (v["width"], v["height"]) == PROFILES[profile][:2]
         and Fraction(v["avg_frame_rate"]) == FPS
-        and int(v["nb_frames"]) == DURATION * FPS
-        and v["color_space"] == "bt709"
+        and int(v.get("nb_frames", 0)) == DURATION * FPS
+        and v.get("sample_aspect_ratio") == "1:1"
+        and v.get("pix_fmt") == "yuv420p"
+        and v.get("color_range") == "tv"
+        and all(v.get(key) == "bt709" for key in ("color_space", "color_primaries", "color_transfer"))
         and a["codec_name"] == "aac"
         and int(a["sample_rate"]) == 48000
         and a["channels"] == 2
-        and all(abs(float(s["duration"]) - DURATION) < 0.03 for s in stream_data)
+        and all(
+            s.get("start_pts") == 0 and s.get("duration_ts", 0) * Fraction(s["time_base"]) == DURATION
+            for s in stream_data
+        )
     ):
-        fail(f"Video or audio timing check failed: {path}")
+        fail(f"Video or audio format, color or timing check failed: {path}")
+    try:
+        verify_timeline(v, a, probe["packets"])
+    except KeyError as exc:
+        fail(f"Missing packet metadata: {exc}")
     sp.run(
         ["ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-map", "0", "-f", "null", "-"],
         check=True,
@@ -460,7 +590,8 @@ def main(argv=None):
         check_assets(strict=args.action == "check")
         tools(build=args.action != "encode")
         if args.action == "check":
-            head = dict(os.environ, ASTRA_THREADS=str(args.threads))
+            sample_counts("master")
+            head = dict(os.environ, ASTRA_THREADS=str(args.threads), ASTRA_METAL=metal_steps())
             for sample in (0, 1):
                 sp.run([str(renderer(sample)), "--check"], env=head, check=True)
             log(

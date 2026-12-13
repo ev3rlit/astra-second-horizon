@@ -58,7 +58,8 @@ V structure(V p, V n, int m, float dx, V &glow, float &gloss) {
     }
     return al;
 }
-V surface(V o, V d, Hit h, RNG &g, bool reflected = false, V *indirect = nullptr, float *visibility = nullptr) {
+V surface(V o, V d, Hit h, RNG &g, bool reflected = false, V *indirect = nullptr,
+          float *visibility = nullptr, V *emission = nullptr) {
     V p = o + d * h.t, n = h.n;
     float dx = max(.00001f, h.t * footprint);
     V glow = 0, al;
@@ -116,6 +117,7 @@ V surface(V o, V d, Hit h, RNG &g, bool reflected = false, V *indirect = nullptr
             c += solar * (al + min(4.f, specular)) * (vis * cs);
         }
     }
+    if (emission && (h.m == SLIT || h.m == LIT || h.m == EMBERS)) *emission = glow;
     return c + glow;
 }
 V waterNormal(V p, float dx) {
@@ -134,15 +136,16 @@ V waterNormal(V p, float dx) {
     }
     return norm(V(a * .036f, 1, b * .063f) + rings(p));
 }
-V water(V o, V d, float t, RNG &g) {
+V water(V o, V d, float t, RNG &g, V &reflectedLight) {
     V p = o + d * t;
     V n = waterNormal(p, t * footprint);
     V r = reflect(d, n);
     r.y = abs(r.y);
     float f = .034f + .966f * pow5(1 - sat(-dot(d, n)));
     Hit h = trace(p, r, .005f, 85000);
-    V l = h.m < 0 ? sky(p, r) : surface(p, r, h, g, true);
+    V l = h.m < 0 ? sky(p, r) : surface(p, r, h, g, true, nullptr, nullptr, &reflectedLight);
     Fog fog = fogRay(p, r, min(60000.f, h.t), .5f, 5.7f);
+    reflectedLight *= (fog.T * f) * V(.81f, .89f, .94f);
     return mix(V(.012f, .029f, .037f), fog.apply(l) * V(.81f, .89f, .94f), f) +
            solar * (min(1.6f, .018f * spec(d, n, .22f)) * cloudSun(p));
 }

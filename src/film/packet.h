@@ -1,11 +1,11 @@
 #pragma once
 // All lanes sample the same pixel at different times within the shutter.
-// Use NEON-width bundles on Apple Silicon and native wider bundles when available.
+// Homebrew Embree on Apple Silicon supports two NEON vectors per 8-ray packet.
 #if defined(__AVX512F__) && !defined(ASTRA_PORTABLE)
 constexpr int packetWidth = 16;
 using RayBundle = RTCRayHit16;
 auto const intersectBundle = rtcIntersect16;
-#elif defined(__AVX2__) && !defined(ASTRA_PORTABLE)
+#elif (defined(__AVX2__) || defined(ASTRA_HAS_METAL)) && !defined(ASTRA_PORTABLE)
 constexpr int packetWidth = 8;
 using RayBundle = RTCRayHit8;
 auto const intersectBundle = rtcIntersect8;
@@ -30,7 +30,9 @@ struct alignas(64) Packet {
         b.mask[j] = ~0u;
         b.id[j] = 0;
         b.flags[j] = 0;
-        b.tfar[j] = 500000;
+        // Water is opaque for primary rays. Keep a small overlap at the shoreline.
+        float sea = d.y < 0 ? -o.y / d.y : 1.e6f;
+        b.tfar[j] = sea > .002f && sea < 120000.f ? sea + .01f : 500000.f;
         r.hit.geomID[j] = RTC_INVALID_GEOMETRY_ID;
         valid[j] = -1;
     }

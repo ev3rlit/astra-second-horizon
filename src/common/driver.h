@@ -41,7 +41,7 @@ int runRenderer(int argc, char **argv) {
         if (checked != threads) throw runtime_error("Unexpected OpenMP thread count");
         if (rtcGetDeviceProperty(device, RTC_DEVICE_PROPERTY_VERSION_MAJOR) != 4)
             throw runtime_error("Embree 4 required");
-        checkTriangle();
+        checkRenderer();
         return 0;
     }
     shot = parse(argv[1], shoreline ? 0 : 1, shoreline ? 0 : 8);

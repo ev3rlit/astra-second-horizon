@@ -15,6 +15,8 @@ struct Pass {
     float ao = 0, z = 0, w = 0;
 };
 #include "mist.h"
+#include "primary.h"
+#include "reflection.h"
 void render() {
     cam = take(local);
     moveRocks();
@@ -33,81 +35,109 @@ void render() {
     for (int k = 0; k < count; k++)
         samples.push_back(take(local + ((k + .5f) / count - .5f) * shutter[shot] * dt / duration[shot]));
     vector<Pass> layers(W * H);
+    vector<WaterLight> lights(W * H);
     vector<float> radius(W * H);
     cerr << cam.o << " fwd " << cam.f << "\n";
-#pragma omp parallel for schedule(dynamic, 2)
-    for (int j = 0; j < H; j++)
-        for (int i = 0; i < W; i++) {
-            uint32_t index = i + j * W;
-            RNG g{hash1(index) ^ hash1(frameID + 532)};
-            float rt = g(), rx = g(), ry = g(), ra = g(), rb = g();
-            float jitter = frac(52.982f * frac(.06711056f * i + .00583715f * j + frameID * .012367f));
-            V sum = 0;
-            Fog fog[4];
-            float distance[4] = {};
-            int slots = 0;
-            Pass accum;
-            for (int k = 0; k < spp; k++) {
-                float x = i + frac(rx + .754877666f * k), y = j + frac(ry + .569840296f * k);
-                Camera &s = samples[min(count - 1, int(count * frac(rt + (k + .35f * g()) / spp)))];
-                phaseS = ((&s - samples.data()) + .5f) / count;
-                V o = s.o, d = s.dir(x, y);
-                if (aperture > 0) {
-                    float rad = aperture * sqrtf(frac(ra + k * .414213562f)),
-                          a = tau * frac(rb + k * .324717957f);
-                    V delta = rad * (s.x * cosf(a) + s.y * sinf(a));
-                    d = norm(d * focus - delta);
-                    o += delta;
-                }
-                Hit h = trace(o, d, .002f);
-                float t = d.y < 0 ? -o.y / d.y : 1e6f;
-                bool sea = t < h.t && t < 120000;
-                if (sea) h.t = t;
-                int f = 0;
-                while (f < slots && abs(distance[f] - h.t) > max(4.f, h.t * .072f))
-                    f++;
-                if (f == slots) {
-                    if (slots == 4)
-                        f = 3;
-                    else
-                        slots++;
-                    fog[f] = fogRay(o, d, h.t, jitter, Q ? .79f : 1.36f);
-                    distance[f] = h.t;
-                }
-                V indirect = 0;
-                float ao = 1;
-                V c;
-                if (fog[f].T < .0011f)
-                    c = 0;
-                else if (sea)
-                    c = water(o, d, t, g);
-                else if (h.m < 0)
-                    c = sky(o, d);
-                else {
-                    c = surface(o, d, h, g, false, &indirect, &ao);
-                    accum.diffuse += indirect * fog[f].T;
-                    accum.ao += ao;
-                    accum.n += h.n;
-                    accum.w++;
-                    accum.z += h.t;
-                }
-                sum += fog[f].apply(c);
+    float densityStep = (Q ? .79f : 1.36f) / max(1, metalSteps());
+    struct First {
+        V o, d;
+        float phase;
+        Hit h;
+    };
+    auto primary = [](V o, V d) {
+        float sea = seaDistance(o, d);
+        return trace(o, d, .002f, sea > .002f && sea < 120000.f ? sea + .01f : 500000.f);
+    };
+    auto prepare = [&](int i, int j, First &first, VolumeRay (&rays)[1]) {
+        V o, d;
+        RNG g = pixelRNG(i + j * W);
+        LensSamples lens(g);
+        lens.ray(samples, i, j, 0, .35f * g(), o, d);
+        first = {o, d, phaseS, primary(o, d)};
+        rays[0] = {pack(o), min(first.h.t, seaDistance(o, d)), pack(d), fogJitter(i, j)};
+        return 1;
+    };
+    auto shade = [&](int i, int j, const First *first, VolumeCache volume) {
+        uint32_t index = i + j * W;
+        RNG g = pixelRNG(index);
+        LensSamples lens(g);
+        float jitter = fogJitter(i, j);
+        V sum = 0;
+        Fog fog[4];
+        float distance[4] = {};
+        int slots = 0;
+        Pass accum;
+        WaterLight light;
+        for (int k = 0; k < spp; k++) {
+            V o, d;
+            Hit h;
+            float offset = .35f * g();
+            if (!k && first) {
+                o = first->o;
+                d = first->d;
+                phaseS = first->phase;
+                h = first->h;
+            } else {
+                lens.ray(samples, i, j, k, offset, o, d);
+                h = primary(o, d);
             }
-            frame[index] = sum / spp;
-            if (aperture > 0) radius[index] = aperture * abs(1.f / focus - 1.f / distance[0]) / footprint;
-            if (accum.w) {
-                accum.ao /= accum.w;
-                accum.z /= accum.w;
-                accum.n = norm(accum.n);
-                accum.diffuse *= 1.f / spp;
+            float t = seaDistance(o, d);
+            bool sea = t < h.t;
+            if (sea) h.t = t;
+            int f = 0;
+            while (f < slots && !sameDepth(distance[f], h.t))
+                f++;
+            if (f == slots) {
+                bool cached = f < volume.range.count;
+                if (slots == 4)
+                    f = 3;
+                else
+                    slots++;
+                fog[f] = cached ? volume[f] : fogRay(o, d, h.t, jitter, densityStep);
+                distance[f] = h.t;
             }
-            layers[index] = accum;
+            V indirect = 0;
+            float ao = 1;
+            V c;
+            if (fog[f].T < .0011f)
+                c = 0;
+            else if (sea) {
+                V glow = 0;
+                c = water(o, d, t, g, glow);
+                light.emission += glow * fog[f].T;
+                light.coverage++;
+            } else if (h.m < 0)
+                c = sky(o, d);
+            else {
+                c = surface(o, d, h, g, false, &indirect, &ao);
+                accum.diffuse += indirect * fog[f].T;
+                accum.ao += ao;
+                accum.n += h.n;
+                accum.w++;
+                accum.z += h.t;
+            }
+            sum += fog[f].apply(c);
         }
+        frame[index] = sum / spp;
+        lights[index] = {light.emission / spp, light.coverage / spp};
+        if (aperture > 0) radius[index] = aperture * abs(1.f / focus - 1.f / distance[0]) / footprint;
+        if (accum.w) {
+            accum.ao /= accum.w;
+            accum.z /= accum.w;
+            accum.n = norm(accum.n);
+            accum.diffuse *= 1.f / spp;
+        }
+        layers[index] = accum;
+        phaseS = .5f;
+        return spp;
+    };
+    tracePixels<First, 1>(densityStep, 0, 0, false, prepare, shade);
     timer("trace");
 #pragma omp parallel for
     for (int j = 0; j < H; j++)
         for (int i = 0; i < W; i++) {
             int k = j * W + i;
+            frame[k] += waterCorrection(lights, W, H, i, j);
             auto &a = layers[k];
             if (!a.w) continue;
             float b = a.ao, w = 1;
@@ -150,12 +180,23 @@ void render() {
 #include "post.h"
 
 constexpr bool shoreline = true;
-void checkTriangle() {
+void checkRenderer() {
     arch.add(V(-1, -1, 5));
     arch.add(V(1, -1, 5));
     arch.add(V(0, 1, 5));
     arch.tri(0, 1, 2, BASALT);
     commit();
     if (abs(trace(V(0), Z).t - 5.f) > .001f) throw runtime_error("Ray test failed");
+    checkVolume();
+    // A bright edge, a fractional pixel and a dry pixel, including the image boundary.
+    for (int width : {96, 2592}) {
+        vector<WaterLight> lights(width);
+        lights[0] = {V(1, 2, 3), 1};
+        lights[1].coverage = .25f;
+        V spread = waterCorrection(lights, width, 1, 1, 0);
+        if (spread.x <= 0 || len(spread + waterCorrection(lights, width, 1, 0, 0)) > 1e-6f ||
+            len(waterCorrection(lights, width, 1, 2, 0)) > 0)
+            throw runtime_error("Water light conservation test failed");
+    }
 }
 #include "driver.h"
